@@ -1,0 +1,3 @@
+#include "../AtlasPluginLogin/BrokerResource.h"
+
+ATLAS_BROKER_RESOURCE RCDATA "..\\AtlasPluginLogin\\build\\AtlasPluginLogin.exe"
