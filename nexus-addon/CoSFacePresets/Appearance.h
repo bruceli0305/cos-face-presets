@@ -23,67 +23,49 @@ using Code = std::array<char, 114>;
 namespace profile {
 // Relative image addresses; object and appearance layouts are shared by these clients.
 struct Layout {
-    Address registry = 0x28a6dc0;
-    Address dialogCallback = 0x402cb0;
-    Address previewCallback = 0x408220;
-    Address previewSurfaceCallback = 0x449c70;
-    Address dialogVtable = 0x1aea2e8;
-    Address previewVtable = 0x1aeaff8;
-    Address controlsCallback = 0x40b560;
-    Address controlsVtable = 0x1aeb8e8;
-    Address validateAppearance = 0x11cba30;
-    Address validateAppearanceField = 0x11cb3b0;
-    Address setPreviewField = 0x40acb0;
-    Address setPreviewAppearance = 0x40abe0;
-    Address refreshControls = 0x40b050;
-    Address refreshConfirmation = 0x404dc0;
-    Address creationContext = 0x28b1480;
-    Address creationContextVtable = 0x2187468;
-    Address creationCallback = 0x41ac70;
-    Address creationVtable = 0x1aecbe0;
-    Address creationEditorInterface = 0x1aecc10;
-    Address creationSceneInterface = 0x1934b10;
-    Address setCreationSex = 0x12a1780;
-    Address refreshCreationModel = 0x29cb70;
-    Address viewport = 0x28a6ee8;
-    Address dialogInterface1 = 0x1aea2f0;
-    Address dialogInterface2 = 0x1aea360;
-    Address dialogInterface3 = 0x1aea3d8;
-    Address previewInterface1 = 0x1aeb040;
-    Address previewInterface2 = 0x1aeb4a0;
-    std::uint32_t confirmationChecksum = 0x01f88b63;
-};
-inline constexpr Layout naeu{};
-inline constexpr Layout china{
-    0x2bb0cb0, // registry
-    0x402dd0, // dialogCallback
-    0x408340, // previewCallback
-    0x449d10, // previewSurfaceCallback
-    0x1af0378, // dialogVtable
-    0x1af1098, // previewVtable
-    0x40b680, // controlsCallback
-    0x1af1988, // controlsVtable
-    0x11d0d20, // validateAppearance
-    0x11d06a0, // validateAppearanceField
-    0x40add0, // setPreviewField
-    0x40ad00, // setPreviewAppearance
-    0x40b170, // refreshControls
-    0x404ee0, // refreshConfirmation
-    0x2bb9d70, // creationContext
-    0x218ea98, // creationContextVtable
-    0x41ad90, // creationCallback
-    0x1af2c80, // creationVtable
-    0x1af2cb0, // creationEditorInterface
-    0x193ab10, // creationSceneInterface
-    0x12a7180, // setCreationSex
-    0x29cb00, // refreshCreationModel
-    0x2bb0dd8, // viewport
-    0x1af0380, // dialogInterface1
-    0x1af03f0, // dialogInterface2
-    0x1af0468, // dialogInterface3
-    0x1af10e0, // previewInterface1
-    0x1af1540, // previewInterface2
-    0x74e67a88,
+    Address registry = 0;
+    Address dialogCallback = 0;
+    Address previewCallback = 0;
+    Address previewSurfaceCallback = 0;
+    Address dialogVtable = 0;
+    Address previewVtable = 0;
+    Address controlsCallback = 0;
+    Address controlsVtable = 0;
+    Address validateAppearance = 0;
+    Address validateAppearanceField = 0;
+    Address setPreviewField = 0;
+    Address setPreviewAppearance = 0;
+    Address refreshControls = 0;
+    Address refreshConfirmation = 0;
+    Address creationContext = 0;
+    Address creationContextVtable = 0;
+    Address creationCallback = 0;
+    Address creationVtable = 0;
+    Address creationEditorInterface = 0;
+    Address creationSceneInterface = 0;
+    Address setCreationSex = 0;
+    Address refreshCreationModel = 0;
+    Address viewport = 0;
+    Address dialogInterface1 = 0;
+    Address dialogInterface2 = 0;
+    Address dialogInterface3 = 0;
+    Address previewInterface1 = 0;
+    Address previewInterface2 = 0;
+
+    bool Makeover() const
+    {
+        return registry && viewport && controlsCallback && controlsVtable && dialogCallback && previewCallback
+            && dialogVtable && dialogInterface1 && dialogInterface2 && dialogInterface3
+            && previewVtable && previewInterface1 && previewInterface2;
+    }
+
+    bool Creation() const
+    {
+        return registry && viewport && controlsCallback && controlsVtable && creationCallback && creationContext
+            && creationContextVtable && creationVtable && creationEditorInterface && creationSceneInterface;
+    }
+
+    bool operator==(const Layout&) const = default;
 };
 inline constexpr std::uint32_t creationAppearanceStep = 3;
 inline constexpr std::uint32_t creationContinueButton = 15;
@@ -101,6 +83,8 @@ struct Memory {
     using RangeFunction = bool (*)(void*, Address, std::size_t, std::stop_token);
     RangeFunction readable = nullptr;
     std::stop_token stop{};
+    // Exact entry checksums from this load, including relocated operands.
+    std::array<std::uint32_t, 8> entryChecksums{};
 
     template<class T>
     bool Read(Address address, T& value) const
@@ -137,7 +121,7 @@ struct Registry {
 inline bool ReadRegistry(const Memory& memory, Registry& registry)
 {
     std::array<std::uint8_t, 24> block{};
-    if (!memory.Read(memory.image + memory.layout.registry, block)) return false;
+    if (!memory.layout.registry || !memory.Read(memory.image + memory.layout.registry, block)) return false;
     registry = {Field<Address>(block, 8), Field<std::uint32_t>(block, 20)};
     const auto bytes = static_cast<std::size_t>(registry.size) * sizeof(Address);
     return registry.table >= 0x10000 && registry.table % alignof(Address) == 0 && registry.size > 0
@@ -339,9 +323,10 @@ inline Capture ReadAppearance(const Memory& memory, PreviewTarget* target = null
 {
     Registry registry{};
     if (!ReadRegistry(memory, registry)) return {};
+    const auto& layout = memory.layout;
     std::optional<Window> dialog;
     std::optional<Window> creation;
-    if (!ForEachPanel(memory, registry, [&](std::uint32_t handle, Address panel) {
+    if (layout.Makeover() && !ForEachPanel(memory, registry, [&](std::uint32_t handle, Address panel) {
         if (const auto found = FindAttachment(memory, panel, handle, memory.layout.dialogCallback)) {
             if (dialog) return false;
             dialog = found;
@@ -353,6 +338,7 @@ inline Capture ReadAppearance(const Memory& memory, PreviewTarget* target = null
     if (dialog) {
         candidate.dialog = *dialog;
     } else {
+        if (!layout.Creation()) return {};
         if (!ForEachPanel(memory, registry, [&](std::uint32_t handle, Address panel) {
             if (const auto found = FindAttachment(memory, panel, handle, memory.layout.creationCallback)) {
                 if (creation) return false;

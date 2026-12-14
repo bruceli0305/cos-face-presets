@@ -1,4 +1,5 @@
 #include "Client.h"
+#include "Locator.h"
 
 #include <cmath>
 
@@ -31,23 +32,6 @@ bool ReadableRange(void* process, Address source, std::size_t size, std::stop_to
         const auto next = base + region.RegionSize;
         if (next <= source) return false;
         source = next;
-    }
-    return true;
-}
-
-struct ImportBinding {
-    Address address;
-    std::uint32_t entryChecksum;
-};
-
-bool MatchesImportBindings(const Memory& memory, std::span<const ImportBinding> bindings)
-{
-    // These checks guard the individual fixed-address calls made by an import.
-    // A change elsewhere in the loaded image does not affect them.
-    for (const auto& binding : bindings) {
-        std::array<std::uint8_t, 24> entry{};
-        if (!memory.Read(memory.image + binding.address, entry)
-            || code::Crc32(entry) != binding.entryChecksum) return false;
     }
     return true;
 }
@@ -96,30 +80,20 @@ Memory ClientMemory(HANDLE process, Address image)
 {
     Memory memory{image, process, ReadProcess};
     memory.readable = ReadableRange;
-    // Select by the functions we use, independent of the executable fingerprint.
-    memory.layout = profile::china;
-    if (!HasAppearanceImportBindings(memory, Editor::Makeover)) memory.layout = profile::naeu;
+    memory.layout = locator::Resolve(memory);
     return memory;
 }
 
 bool HasAppearanceImportBindings(const Memory& memory, Editor editor)
 {
-    const ImportBinding common[]{
-        {memory.layout.validateAppearance, 0xe3099d3a},
-        {memory.layout.refreshControls, 0x1039f4e4},
-    };
-    const ImportBinding creation[]{
-        {memory.layout.validateAppearanceField, 0x1e471888},
-        {memory.layout.setCreationSex, 0x6390a148},
-        {memory.layout.refreshCreationModel, 0x969f4544},
-    };
-    const ImportBinding makeover[]{
-        {memory.layout.setPreviewField, 0x548be9d0},
-        {memory.layout.setPreviewAppearance, 0xebdf78d7},
-        {memory.layout.refreshConfirmation, memory.layout.confirmationChecksum},
-    };
-    return memory.image && MatchesImportBindings(memory, common)
-        && MatchesImportBindings(memory, editor == Editor::Creation ? std::span{creation} : std::span{makeover});
+    using profile::Layout;
+    const auto valid = [&](locator::Member member) { return locator::Verified(memory, member); };
+    if (!valid(&Layout::validateAppearance) || !valid(&Layout::refreshControls)) return false;
+    if (editor == Editor::Creation)
+        return memory.layout.Creation() && valid(&Layout::validateAppearanceField)
+            && valid(&Layout::setCreationSex) && valid(&Layout::refreshCreationModel);
+    return memory.layout.Makeover() && valid(&Layout::setPreviewField)
+        && valid(&Layout::setPreviewAppearance) && valid(&Layout::refreshConfirmation);
 }
 
 ImportState ImportPreview(const Memory& memory, const PreviewTarget& expectedTarget,
@@ -157,8 +131,7 @@ ImportState ImportPreview(const Memory& memory, const PreviewTarget& expectedTar
         const bool creationKit = selectedOptions == ImportState::CreationRequiresKit;
         if (planned[profile::sex] != current.preview[profile::sex])
             return creationKit ? ImportState::CreationSelectSex : ImportState::PartialSelectSex;
-        const ImportBinding field[]{{memory.layout.validateAppearanceField, 0x1e471888}};
-        if (!MatchesImportBindings(memory, field)) return ImportState::BindingsUnavailable;
+        if (!locator::Verified(memory, &profile::Layout::validateAppearanceField)) return ImportState::BindingsUnavailable;
         const auto validateField = reinterpret_cast<ValidateAppearanceField>(memory.image + memory.layout.validateAppearanceField);
         auto candidate = PlanPartialImport(current.preview, planned, validate, validateField, optionSet);
         if (!candidate) return creationKit ? ImportState::CreationNoApplicableOptions : ImportState::PartialNoApplicableOptions;
@@ -240,7 +213,7 @@ std::optional<PhotoArea> ReadMakeoverPhotoArea(const Memory& memory, const Previ
 {
     Registry registry{};
     std::array<float, 2> viewport{};
-    if (target.editor != Editor::Makeover || !ReadRegistry(memory, registry)
+    if (!memory.layout.previewSurfaceCallback || target.editor != Editor::Makeover || !ReadRegistry(memory, registry)
         || !StillRegistered(memory, registry, target.dialog, memory.layout.dialogCallback)
         || !StillRegistered(memory, registry, target.model, memory.layout.previewCallback)
         || !IsChild(memory, target.dialog.panel, target.model.panel, 2)

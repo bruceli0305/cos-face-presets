@@ -7,7 +7,7 @@
 
 ## 从源码构建
 
-当前源码版本为 **v0.6.9**。构建需要 Visual Studio 的 v145 x64 C++ 工具链、Windows SDK 和 PowerShell。从仓库根目录运行：
+当前源码版本为 **v0.6.10**。构建需要 Visual Studio 的 v145 x64 C++ 工具链、Windows SDK 和 PowerShell。从仓库根目录运行：
 
     ./nexus-addon/CoSFacePresets/build.ps1 -Test
 

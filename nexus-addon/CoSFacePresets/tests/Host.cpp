@@ -1,4 +1,5 @@
 #include "Client.h"
+#include "Locator.h"
 #include "Export.h"
 #include "PhotoExport.h"
 #include "../../AtlasPluginLogin/BrokerResource.h"
@@ -16,6 +17,70 @@
 #include <map>
 #include <stdexcept>
 #include <string_view>
+
+namespace face::profile {
+// Historical addresses are test data only.
+inline constexpr Layout naeu{
+    0x28a6dc0, // registry
+    0x402cb0, // dialogCallback
+    0x408220, // previewCallback
+    0x449c70, // previewSurfaceCallback
+    0x1aea2e8, // dialogVtable
+    0x1aeaff8, // previewVtable
+    0x40b560, // controlsCallback
+    0x1aeb8e8, // controlsVtable
+    0x11cba30, // validateAppearance
+    0x11cb3b0, // validateAppearanceField
+    0x40acb0, // setPreviewField
+    0x40abe0, // setPreviewAppearance
+    0x40b050, // refreshControls
+    0x404dc0, // refreshConfirmation
+    0x28b1480, // creationContext
+    0x2187468, // creationContextVtable
+    0x41ac70, // creationCallback
+    0x1aecbe0, // creationVtable
+    0x1aecc10, // creationEditorInterface
+    0x1934b10, // creationSceneInterface
+    0x12a1780, // setCreationSex
+    0x29cb70, // refreshCreationModel
+    0x28a6ee8, // viewport
+    0x1aea2f0, // dialogInterface1
+    0x1aea360, // dialogInterface2
+    0x1aea3d8, // dialogInterface3
+    0x1aeb040, // previewInterface1
+    0x1aeb4a0, // previewInterface2
+};
+inline constexpr Layout china{
+    0x2bb0cb0, // registry
+    0x402dd0, // dialogCallback
+    0x408340, // previewCallback
+    0x449d10, // previewSurfaceCallback
+    0x1af0378, // dialogVtable
+    0x1af1098, // previewVtable
+    0x40b680, // controlsCallback
+    0x1af1988, // controlsVtable
+    0x11d0d20, // validateAppearance
+    0x11d06a0, // validateAppearanceField
+    0x40add0, // setPreviewField
+    0x40ad00, // setPreviewAppearance
+    0x40b170, // refreshControls
+    0x404ee0, // refreshConfirmation
+    0x2bb9d70, // creationContext
+    0x218ea98, // creationContextVtable
+    0x41ad90, // creationCallback
+    0x1af2c80, // creationVtable
+    0x1af2cb0, // creationEditorInterface
+    0x193ab10, // creationSceneInterface
+    0x12a7180, // setCreationSex
+    0x29cb00, // refreshCreationModel
+    0x2bb0dd8, // viewport
+    0x1af0380, // dialogInterface1
+    0x1af03f0, // dialogInterface2
+    0x1af0468, // dialogInterface3
+    0x1af10e0, // previewInterface1
+    0x1af1540, // previewInterface2
+};
+}
 
 namespace {
 void Check(bool condition, const char* failure)
@@ -755,6 +820,72 @@ const char* Translate(const char* key)
     return item->second[displayLanguage].c_str();
 }
 
+int CheckImage(const wchar_t* path, bool baseline)
+{
+    const auto file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "Cannot open client image");
+    const auto mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY | SEC_IMAGE_NO_EXECUTE, 0, 0, nullptr);
+    CloseHandle(file);
+    Check(mapping != nullptr, "Cannot map client image");
+    const auto view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(mapping);
+    Check(view != nullptr, "Cannot read mapped image");
+    const auto start = GetTickCount64();
+    const auto memory = face::ClientMemory(GetCurrentProcess(), reinterpret_cast<face::Address>(view));
+    const auto& layout = memory.layout;
+    const auto makeover = face::HasAppearanceImportBindings(memory, face::Editor::Makeover);
+    const auto creation = face::HasAppearanceImportBindings(memory, face::Editor::Creation);
+    std::cout << "scanMs=" << GetTickCount64() - start << " makeover=" << layout.Makeover()
+        << " creation=" << layout.Creation() << " photos=" << bool(layout.previewSurfaceCallback)
+        << " makeoverImport=" << makeover << " creationImport=" << creation << '\n';
+    Check(layout.Makeover() && layout.Creation() && layout.previewSurfaceCallback && makeover && creation,
+        "Incomplete dynamic bindings");
+    if (baseline) Check(layout == face::profile::naeu || layout == face::profile::china,
+        "Dynamic bindings differ from the historical fixture");
+    CheckReader(layout);
+    CheckCreation(layout);
+    CheckFooter(layout);
+    CheckPhotoArea(layout);
+
+    // Perturb only the reader's private copies. Never execute or edit client code.
+    struct Sample {
+        face::Address entry;
+        face::Address second;
+        bool duplicate;
+    } sample{memory.image + layout.setPreviewField, memory.image + layout.refreshControls, false};
+    auto changed = memory;
+    changed.context = &sample;
+    changed.read = [](void* context, face::Address source, void* output, std::size_t size) {
+        const auto& test = *static_cast<Sample*>(context);
+        SIZE_T actual{};
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(source), output, size, &actual)
+            || actual != size) return false;
+        if (test.entry >= source && test.entry - source < size) {
+            auto* bytes = static_cast<std::uint8_t*>(output);
+            if (test.duplicate) {
+                if (test.second < source || test.second - source + 96 > size || test.entry - source + 96 > size) return false;
+                // Use a second real unwind entry as the duplicate candidate.
+                std::memcpy(bytes + (test.second - source), bytes + (test.entry - source), 96);
+            } else bytes[test.entry - source] ^= 1;
+        }
+        return true;
+    };
+    Check(!face::HasAppearanceImportBindings(changed, face::Editor::Makeover),
+        "Changed entry must disable import before a call");
+    sample.entry += 44; // Relocation is ignored during discovery, but must stay fixed after load.
+    Check(!face::HasAppearanceImportBindings(changed, face::Editor::Makeover),
+        "Changed operand must disable import even when the normalized signature still matches");
+    sample.entry -= 44;
+    changed.layout = face::locator::Resolve(changed);
+    Check(changed.layout.Makeover() && !changed.layout.setPreviewField
+        && face::HasAppearanceImportBindings(changed, face::Editor::Creation),
+        "Missing makeover import must preserve export and creation");
+    sample.duplicate = true;
+    Check(!face::locator::Resolve(changed).setPreviewField, "Ambiguous entry must be rejected");
+    UnmapViewOfFile(view);
+    return 0;
+}
+
 void CheckDll(const wchar_t* path)
 {
     const auto module = LoadLibraryW(path);
@@ -766,7 +897,7 @@ void CheckDll(const wchar_t* path)
     Check(addon && std::string_view(addon->Name) == "CoS Face Presets"
         && addon->Signature == 0x903c01a2u && addon->APIVersion == NEXUS_API_VERSION, "Nexus identity mismatch");
     Check(addon->Version.Major == 0 && addon->Version.Minor == 6
-        && addon->Version.Build == 9 && addon->Version.Revision == 0, "Release tag must match DLL version");
+        && addon->Version.Build == 10 && addon->Version.Revision == 0, "Release tag must match DLL version");
     const auto resource = FindResourceW(module, MAKEINTRESOURCEW(ATLAS_BROKER_RESOURCE), RT_RCDATA);
     Check(resource && SizeofResource(module, resource) > 1024, "Single DLL must contain the Windows login program");
     const auto payload = LoadResource(module, resource);
@@ -880,7 +1011,7 @@ int CheckLive(const wchar_t* processId, const wchar_t* imageBase, std::wstring_v
     std::stop_source lifetime;
     memory.stop = lifetime.get_token();
     const auto started = std::chrono::steady_clock::now();
-    std::cout << "CLIENT=" << (memory.layout.registry == face::profile::china.registry ? "CN" : "NAEU")
+    std::cout << "CLIENT=" << (memory.layout.Makeover() && memory.layout.Creation() ? "bound" : "incomplete")
         << " makeoverImport=" << (face::HasAppearanceImportBindings(memory, face::Editor::Makeover) ? "bound" : "missing")
         << " creationImport=" << (face::HasAppearanceImportBindings(memory, face::Editor::Creation) ? "bound" : "missing") << '\n';
     face::PreviewTarget preview{};
@@ -931,6 +1062,8 @@ int CheckLive(const wchar_t* processId, const wchar_t* imageBase, std::wstring_v
 int wmain(int argc, wchar_t** argv)
 {
     try {
+        if (argc == 3 && (std::wstring_view(argv[1]) == L"--image" || std::wstring_view(argv[1]) == L"--baseline"))
+            return CheckImage(argv[2], std::wstring_view(argv[1]) == L"--baseline");
         if ((argc == 4 || argc == 5) && std::wstring_view(argv[1]) == L"--live")
             return CheckLive(argv[2], argv[3], argc == 5 ? argv[4] : L"");
         Check(argc == 2, "Expected the addon DLL path");

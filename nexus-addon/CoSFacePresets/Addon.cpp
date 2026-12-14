@@ -15,7 +15,7 @@
 
 namespace {
 constexpr char name[] = "CoS Face Presets";
-constexpr AddonVersion_t version{0, 6, 9, 0};
+constexpr AddonVersion_t version{0, 6, 10, 0};
 constexpr char updateLink[] = "https://github.com/bruceli0305/cos-face-presets";
 struct Label {
     const char* id;
@@ -210,6 +210,9 @@ constexpr Label draftChangedHint{"CoSFacePresets.DraftChanged",
     "The appearance changed. Check the share code again before importing.", "当前外观已变更，请重新检查分享码后再导入。"};
 constexpr Label windowUnavailableHint{"CoSFacePresets.WindowUnavailable",
     "Import is unavailable until the game window is ready.", "游戏窗口尚未就绪，暂时无法导入。"};
+constexpr Label screenMissingHint{"CoSFacePresets.ScreenMissing",
+    "Some appearance screens could not be identified. Check for addon updates.",
+    "未能识别部分外观界面，请检查插件更新。"};
 constexpr Label versionLabel{"CoSFacePresets.Version", "Version", "版本"};
 constexpr Label languageLabel{"CoSFacePresets.Language", "Interface language###CoSFaceLanguage", "界面语言###CoSFaceLanguage"};
 constexpr Label languageSaveError{"CoSFacePresets.LanguageSave", "Could not save the interface language.", "无法保存界面语言。"};
@@ -244,7 +247,7 @@ constexpr std::array labels{importButton, exportButton, currentItem, originalIte
     partialOptionsHint, partialReasonHint, partialSexHint, partialNoneHint, presetOptionLabel,
     faceOptionLabel, colorOptionLabel, otherOptionLabel, partialKitAppliedHint, retainedColorsLabel, retainedPresetsLabel, partialAppliedHint, selectPresetSexHint, noApplicableOptionsHint,
     draftChangedHint, windowUnavailableHint,
-    versionLabel, languageLabel, languageSaveError, updateHint, atlasSignIn, atlasSignOut, atlasSwitch, atlasWaiting,
+    screenMissingHint, versionLabel, languageLabel, languageSaveError, updateHint, atlasSignIn, atlasSignOut, atlasSwitch, atlasWaiting,
     atlasChecking, atlasCancel, atlasRevoked, atlasRequired, atlasOffline, atlasInstall, atlasStorage, atlasLocalLogout,
     atlasOpenDevice, atlasCopyDevice, atlasDeviceCopied, atlasDeviceHelp, atlasExpired, atlasDenied};
 const Label* exportFeedback = nullptr;
@@ -777,6 +780,8 @@ void DrawOptions()
         ImGui::TextWrapped("%s", "Simplified Chinese requires a Chinese font in Windows or Nexus.");
     ImGui::Text("%s %u.%u.%u", Localized(versionLabel), static_cast<unsigned>(version.Major),
         static_cast<unsigned>(version.Minor), static_cast<unsigned>(version.Build));
+    if (!client.layout.Makeover() || !client.layout.Creation())
+        ImGui::TextWrapped("%s", Localized(screenMissingHint));
     ImGui::TextWrapped("%s", Localized(optionsHint));
     ImGui::TextWrapped("%s", Localized(updateHint));
     DrawAtlasLogin();
@@ -870,7 +875,7 @@ void DrawImportPopup(const std::optional<face::FooterPosition>& position)
 
 void DrawPreviewButtons()
 {
-    if (!api) return;
+    if (!api || (!client.layout.Makeover() && !client.layout.Creation())) return;
     ImGui::SetCurrentContext(static_cast<ImGuiContext*>(api->ImguiContext));
     auto position = footer ? face::ReadFooter(client, *footer) : std::nullopt;
     if (!position) footer.reset();
