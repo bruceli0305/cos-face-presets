@@ -23,6 +23,28 @@ v0.6.3 uses Nexus signature `0x903C01A2`. When upgrading from v0.6.2 or earlier,
 
 分享码对应打开导出弹窗时读取的外观。v0.6.4 起，插件不再按 EXE 指纹限制客户端。可用性取决于游戏当前外观预览窗口、数据布局和导入调用是否仍能识别。
 
+## v0.6.14 在外观检查中导出捏脸码
+
+升级前完全退出游戏，替换 `addons/CoSFacePresets.dll`，重启后确认 Nexus 中的版本为 **0.6.14**。插件通过 Nexus 的 MinHook 接口监听外观检查窗口接收角色的时机，禁用运行中热卸载。在外观检查窗口中，插件只读取展示角色的外观，不调用导入或分享功能。
+
+选中玩家，右键头像打开 **外观检查**，或选中后输入 `/inspect`。等人物显示后，点击标题栏右侧、关闭按钮左边的 **导出捏脸码**，选择 **复制码** 或 **导出 TXT**。标题栏空间不足时，按钮会移到窗口旁边。导出的 CFP1 码可以在同种族的化妆师预览或创建角色界面导入，仍受客户端可用选项限制。
+
+如果按钮没有出现，请保持外观检查窗口打开，在 Nexus 的 **CoS Face Presets** 设置里点击 **复制外观检查捏脸码**。此入口无需定位按钮坐标。下方会提示是否复制成功，或指出窗口、玩家、角色记录、捏脸数据中哪一步无法确认。
+
+游戏可能在人物模型加载完成后清空窗口中的角色引用。插件在窗口接收玩家时临时保留当前窗口的 45 字节外观快照，换人、隐藏或关闭窗口后失效。入口校验失败或 Nexus 无法监听时，仍会尝试读取窗口中尚未释放的实时数据。
+
+插件加载时会从当前客户端定位外观检查窗口，解析角色和捏脸数据的字段位置。相关代码在函数内移动、字段位置改变时，只要特征仍唯一且相互吻合，就能继续读取。解析只在加载时执行。
+
+客户端若更改通用窗口结构、函数实现或 45 字节外观格式，仍可能需要适配。识别失败时，插件不使用旧位置猜测。仅外观检查的定位失效时，化妆师和创建角色仍可独立使用。
+
+只切换场景中的选中目标时，窗口可能仍在展示上一位玩家。请对新目标重新打开外观检查。窗口关闭、展示角色或外观发生变化时，原导出弹窗会关闭。无法核对窗口、角色和外观记录时不提供该角色的码。
+
+此窗口只支持本地导出，不提供导入、截图和一键分享。捏脸码不含角色名、账号、装备皮肤或染料。TXT 文件保存在插件的 `exports` 目录，文件名以 `CoSFacePresets-inspection-` 开头。
+
+Restart the game after replacing the DLL. Select a player and open **Inspect Cosmetics** or type `/inspect`. Click **Export preset** to the left of the close button to copy a CFP1 code or save a TXT file. If the title bar is too narrow, the button moves beside the panel. If the button is missing, keep the panel open and choose **Copy inspected preset** in the addon settings. Reopen Inspect Cosmetics to inspect a different player. This panel only supports local export.
+
+本地验证覆盖两份国际服客户端的离线定位、模拟字段移动、位置冲突和模拟窗口的导出流程。国际服已完成游戏内试用，国服实机效果待验证。核对时可请同一位玩家在化妆师处导出「角色原始」，和外观检查导出的码比较，确认 45 字节是否一致。游戏客户端可能未同步其他玩家的全部滑杆数据。
+
 ## v0.6.10 动态定位
 
 国服与美服使用同一份 DLL。加载时从当前客户端的 x64 函数表查找界面和导入特征，按相对引用解析位置。普通地址移动无需更换地址表。若界面结构、函数实现或编译方式改变，仍可能需要更新插件。没有唯一匹配时不回退到旧地址。设置页会提示界面识别失败，导入函数单独失效时仍可导出。导入前再次核对本次加载的函数入口，保留目标客户端的种族和选项校验。

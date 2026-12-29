@@ -6,13 +6,14 @@
 #include <filesystem>
 
 namespace face {
-inline std::wstring ExportStem(bool preview)
+inline std::wstring ExportStem(bool preview, Editor editor)
 {
     SYSTEMTIME time{};
     GetLocalTime(&time);
     wchar_t stem[96]{};
+    const auto* source = editor == Editor::Inspection ? L"inspection" : (preview ? L"preview" : L"original");
     if (swprintf_s(stem, L"CoSFacePresets-%ls-%04u%02u%02u-%02u%02u%02u",
-        preview ? L"preview" : L"original", static_cast<unsigned>(time.wYear),
+        source, static_cast<unsigned>(time.wYear),
         static_cast<unsigned>(time.wMonth), static_cast<unsigned>(time.wDay),
         static_cast<unsigned>(time.wHour), static_cast<unsigned>(time.wMinute),
         static_cast<unsigned>(time.wSecond)) < 0)
@@ -63,9 +64,9 @@ std::optional<std::filesystem::path> SaveExportFile(const std::filesystem::path&
 }
 
 inline std::optional<std::filesystem::path> SaveCodeText(const std::filesystem::path& directory,
-    const Code& code, bool preview)
+    const Code& code, bool preview, Editor editor = Editor::Makeover)
 {
-    return SaveExportFile(directory, ExportStem(preview), L".txt", [&](HANDLE file) {
+    return SaveExportFile(directory, ExportStem(preview, editor), L".txt", [&](HANDLE file) {
         auto text = code;
         text.back() = '\n';
         return WriteBytes(file, text.data(), static_cast<DWORD>(text.size()));

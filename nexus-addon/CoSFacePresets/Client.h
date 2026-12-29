@@ -24,6 +24,9 @@ struct FooterPosition {
     float middle;
     float top;
     Editor editor;
+    float right;
+
+    std::array<float, 2> InspectionButton(float displayWidth, float displayHeight, float width, float height) const;
 };
 
 std::optional<FooterAnchor> FindFooter(const Memory& memory);

@@ -49,6 +49,16 @@ inline constexpr Layout naeu{
     0x1aea3d8, // dialogInterface3
     0x1aeb040, // previewInterface1
     0x1aeb4a0, // previewInterface2
+    0x493690, // inspectionCallback
+    0x1af6f38, // inspectionVtable
+    0x1af7070, // inspectionInterface
+    0x216a330, // characterVtable
+    0x216a9a0, // characterInterface
+    0x2172510, // coreStatsVtable
+    {0x78, 0x80, 0x388, 0x118, 0x18}, // inspectionOffsets
+    0x494270, // inspectionSetter
+    0x2168128, // playerVtable
+    0x20, // playerCharacter
 };
 inline constexpr Layout china{
     0x2bb0cb0, // registry
@@ -92,6 +102,9 @@ struct Fixture {
     static constexpr face::Address image = 0x140000000;
     static constexpr face::Address storage = 0x100000000;
     static constexpr face::Address slots = storage + 0x100;
+    static constexpr face::Address character = storage + 0x400;
+    static constexpr face::Address otherCharacter = storage + 0x800;
+    static constexpr face::Address stats = storage + 0xc00;
     static constexpr face::Address expandedSlots = storage + 0x100000;
     static constexpr face::Address dialogPanel = storage + 0x1000;
     static constexpr face::Address previewPanel = storage + 0x1400;
@@ -171,6 +184,9 @@ struct Fixture {
             || size > fixture.bytes.size() - (address - storage)) return false;
         if (fixture.changeDuringRead && address == preview && fixture.previewReads++ == 1)
             fixture.Put(preview + 0x70, std::uint8_t{123});
+        if (fixture.changeDuringRead && address == stats + fixture.memory.layout.inspectionOffsets.appearance
+            && fixture.previewReads++ == 1)
+            fixture.Put(address + 8, std::uint8_t{123});
         std::memcpy(target, fixture.bytes.data() + (address - storage), size);
         return true;
     }
@@ -272,6 +288,124 @@ void CheckReader(face::profile::Layout layout)
     fixture.Put(Fixture::slots + 8, face::Address{0});
     Check(face::ReadAppearance(fixture.memory).state == face::State::NoPreview,
         "Closed preview cannot export a leftover object");
+}
+
+void CheckInspection(face::profile::Layout layout)
+{
+    using namespace face;
+    Check(layout.Inspection(), "Missing inspection bindings");
+    const auto& offsets = layout.inspectionOffsets;
+    Check(offsets.character + 8 <= Fixture::preview - Fixture::dialog
+        && offsets.coreStats + 8 <= Fixture::otherCharacter - Fixture::character
+        && offsets.owner + 8 <= Fixture::dialogPanel - Fixture::stats, "Inspection fields fit the test objects");
+    Fixture fixture{layout};
+    const auto& memory = fixture.memory;
+    fixture.Attach(1, Fixture::dialogPanel, Fixture::dialog, layout.inspectionCallback);
+    fixture.Put(Fixture::dialogPanel + 0x30, std::array{210.0f, 100.0f, 640.0f, 690.0f});
+    fixture.Put(Fixture::dialog, Fixture::image + layout.inspectionVtable);
+    fixture.Put(Fixture::dialog + offsets.dialogInterface, Fixture::image + layout.inspectionInterface);
+    fixture.Put(Fixture::dialog + offsets.character, Fixture::character);
+    for (const auto character : {Fixture::character, Fixture::otherCharacter}) {
+        fixture.Put(character, Fixture::image + layout.characterVtable);
+        fixture.Put(character + 8, Fixture::image + layout.characterInterface);
+        fixture.Put(character + offsets.coreStats, Fixture::stats);
+    }
+    fixture.Put(Fixture::stats, Fixture::image + layout.coreStatsVtable);
+    fixture.Put(Fixture::stats + offsets.owner, Fixture::character);
+    const auto record = Fixture::stats + offsets.appearance;
+    Check(FindFooter(memory) && ReadAppearance(memory).state != State::Ready,
+        "Show the button while waiting for a populated inspection record");
+    Appearance look{};
+    for (std::size_t i = 0; i < look.size(); ++i) look[i] = static_cast<std::uint8_t>(i + 1);
+    look[profile::race] = 2;
+    look[profile::sex] = 1;
+    fixture.Put(record, look);
+
+    PreviewTarget target{};
+    const auto capture = ReadAppearance(memory, &target);
+    Appearance decoded{};
+    Check(capture.state == State::Ready && capture.editor == Editor::Inspection && capture.preview == look
+        && target.record == record && target.character == Fixture::character
+        && Decode(Encode(capture.preview).data(), decoded) == ImportState::Ready && decoded == look,
+        "Export all 45 inspected bytes without applying the editable model's alternate bank");
+    const auto anchor = FindFooter(memory);
+    const auto position = anchor ? ReadFooter(memory, *anchor) : std::nullopt;
+    Check(position && position->editor == Editor::Inspection && position->left == 210.0f / 1332.0f
+        && position->right == 640.0f / 1332.0f
+        && position->top == 1 - 690.0f / 768.0f, "Anchor export to the inspection window");
+    // The reported layout has a 340 px panel with a title at the left and
+    // a close control near the right edge. Exercise both localized widths.
+    fixture.Put(Fixture::dialogPanel + 0x30, std::array{35.0f, 240.0f, 375.0f, 694.0f});
+    const auto moved = ReadFooter(memory, *anchor);
+    Check(moved.has_value(), "Follow the dragged inspection panel");
+    for (const float scale : {0.9f, 1.0f, 1.5f}) {
+        for (const float width : {76.0f, 108.0f}) {
+            const auto [x, y] = moved->InspectionButton(1332 * scale, 768 * scale, width, 20);
+            Check(x > 150 * scale && x + width <= 346 * scale && y >= 33 * scale && y + 20 <= 64 * scale,
+                "Keep export in the title bar between the title and close control");
+        }
+    }
+    Check(moved->InspectionButton(1332, 768, 190, 32)[0] > 375, "Move oversized buttons beside the panel");
+    fixture.Put(Fixture::dialogPanel + 0x30, std::array{-3.0f, -4.0f, 640.0f, 769.0f});
+    Check(ReadFooter(memory, *anchor).has_value(), "Keep inspection visible when the panel crosses the viewport");
+    if (layout.InspectionEvent()) {
+        constexpr auto player = Fixture::oldPreview;
+        fixture.Put(player, Fixture::image + layout.playerVtable);
+        fixture.Put(player + layout.playerCharacter, Fixture::character);
+        fixture.Put(Fixture::dialog + offsets.character, Address{0});
+        const auto snapshot = CaptureInspection(memory, Fixture::dialog, player);
+        Check(snapshot.state == InspectionState::Ready && snapshot.capture == capture
+            && snapshot.target == target, "Capture the incoming player before the model detaches");
+        fixture.Put(record, Appearance{});
+        Check(InspectionStillOpen(memory, snapshot) && snapshot.capture.preview == look && FindFooter(memory)
+            && ReadAppearanceAt(memory, target).state == State::Unavailable,
+            "Export the window snapshot after model release without dereferencing stale character data");
+        fixture.Put(record, look);
+        fixture.Put(Fixture::dialog + offsets.character, Fixture::otherCharacter);
+        Check(!InspectionStillOpen(memory, snapshot), "Reject a replaced character");
+        fixture.Put(Fixture::dialog + offsets.character, Fixture::character);
+        fixture.Put(Fixture::slots + 8, Address{0});
+        Check(!InspectionStillOpen(memory, snapshot), "Drop the cached look when the dialog closes");
+        fixture.Put(Fixture::slots + 8, Fixture::dialogPanel);
+        fixture.Put(player, Address{0});
+        Check(CaptureInspection(memory, Fixture::dialog, player).state == InspectionState::Player,
+            "Do not use a mismatched player type");
+    }
+    bool kit = false;
+    Check(CheckImport(capture, look) == ImportState::Unavailable
+        && CheckImportOptions(Editor::Inspection, look, nullptr, kit) == ImportState::Unavailable
+        && ImportPreview(memory, target, capture, look, false) == ImportState::Unavailable
+        && !HasAppearanceImportBindings(memory, Editor::Inspection)
+        && !ReadMakeoverPhotoArea(memory, target), "Inspection forbids imports and gallery photos");
+
+    fixture.changeDuringRead = true;
+    Check(ReadAppearanceAt(memory, target).state == State::Unavailable, "Reject a changing inspected appearance");
+    fixture.changeDuringRead = false;
+    fixture.Put(record, look);
+    for (const auto slot : {profile::race, profile::sex}) {
+        fixture.Put(record + slot, std::uint8_t{255});
+        Check(ReadAppearanceAt(memory, target).state == State::Unavailable, "Reject invalid race or sex on inspection");
+        fixture.Put(record, look);
+    }
+    fixture.Put(Fixture::dialogPanel + 0x29c, 0x200u);
+    Check(!FindFooter(memory) && !ReadFooter(memory, *anchor), "Reject hidden inspection panels");
+    fixture.Put(Fixture::dialogPanel + 0x29c, 0u);
+    fixture.Attach(3, Fixture::otherPanel, Fixture::oldPreview, layout.inspectionCallback);
+    Check(!FindFooter(memory), "Reject multiple registered inspection dialogs");
+    fixture.Put(Fixture::otherPanel + 0x29c, 0x200u);
+    Check(FindFooter(memory).has_value(), "Ignore hidden inspection windows during discovery");
+    fixture.Put(Fixture::slots + 3 * 8, Address{0});
+    fixture.Put(Fixture::dialog + offsets.character, Fixture::otherCharacter);
+    Check(ReadAppearance(memory).state != State::Ready, "Reject a record belonging to another character");
+    fixture.Put(Fixture::stats + offsets.owner, Fixture::otherCharacter);
+    Check(!ReadFooter(memory, *anchor) && ReadAppearanceAt(memory, target).state == State::Unavailable
+        && FindFooter(memory).has_value(), "Invalidate an old export even when the new character has identical data");
+    fixture.Put(Fixture::stats, Address{0});
+    Check(ReadAppearance(memory).state != State::Ready, "Reject a mismatched core stats type");
+    fixture.Put(Fixture::stats, Fixture::image + layout.coreStatsVtable);
+    fixture.Put(Fixture::slots + 8, Address{0});
+    Check(ReadAppearance(memory).state == State::NoPreview && !ReadFooter(memory, *anchor),
+        "Closed inspection cannot export a leftover character");
 }
 
 void CheckLargeRegistry(face::profile::Layout layout)
@@ -660,6 +794,7 @@ void CheckTextExport()
     const auto originalCode = face::Encode(snapshot.original);
     const auto first = face::SaveCodeText(directory, currentCode, true);
     const auto second = face::SaveCodeText(directory, originalCode, true);
+    const auto inspected = face::SaveCodeText(directory, currentCode, true, face::Editor::Inspection);
     Check(first && second && first != second && first->extension() == L".txt" && second->extension() == L".txt",
         "TXT writes use distinct names");
     const auto read = [](const std::filesystem::path& file) {
@@ -669,9 +804,12 @@ void CheckTextExport()
     Check(read(*first) == std::string(currentCode.data()) + "\n"
         && read(*second) == std::string(originalCode.data()) + "\n",
         "TXT contains the exact selected share code without overwriting a previous file");
+    Check(inspected && inspected->filename().wstring().starts_with(L"CoSFacePresets-inspection-")
+        && read(*inspected) == read(*first), "Inspection TXT marks its source and contains only the code");
     Check(!face::SaveCodeText(*first, currentCode, false), "Report a non-directory destination");
     std::filesystem::remove(*first);
     std::filesystem::remove(*second);
+    std::filesystem::remove(*inspected);
     Check(std::filesystem::remove(directory), "No staging file remains after successful exports");
 }
 
@@ -820,6 +958,51 @@ const char* Translate(const char* key)
     return item->second[displayLanguage].c_str();
 }
 
+// Reproduce a layout change in the test reader's private copy of the old
+// international image. No game code is executed or modified.
+void CheckMovedInspection(face::Memory memory)
+{
+    using namespace face;
+    struct Sample {
+        Address image;
+        bool conflictingGetter = false;
+    } sample{memory.image};
+    memory.context = &sample;
+    memory.read = [](void* context, Address source, void* output, std::size_t size) {
+        const auto& test = *static_cast<Sample*>(context);
+        SIZE_T actual{};
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(source), output, size, &actual)
+            || actual != size) return false;
+        const auto rva = source - test.image;
+        if (rva != 0x1000 || size < 0x1209000) return true;
+        auto* bytes = static_cast<std::uint8_t*>(output);
+        auto* dialog = bytes + (0x4939df - rva);
+        auto* setter = bytes + (0x494270 - rva);
+        auto* stats = bytes + (0x11d88d0 - rva);
+        auto* core = bytes + (0x1208d0e - rva);
+        auto* appearance = bytes + (0x26f870 - rva);
+        dialog[69] = 0x60;
+        dialog[80] = 0x68;
+        dialog[91] = 0x70;
+        dialog[19] = setter[78] = 0x90;
+        std::memmove(setter + 71, setter + 63, 24);
+        for (const auto at : {9, 47, 60}) stats[at] = 0x98;
+        core[80] = 0x20;
+        core[129] = 0x1a;
+        if (!test.conflictingGetter) appearance[3] = 0x1a;
+        return true;
+    };
+    memory.layout = locator::Resolve(memory);
+    Check(memory.layout.inspectionOffsets == profile::InspectionOffsets{0x70, 0x90, 0x3a0, 0x120, 0x1a},
+        "Resolve shifted dialog, character, stats owner and appearance fields");
+    CheckInspection(memory.layout);
+    sample.conflictingGetter = true;
+    memory.layout = locator::Resolve(memory);
+    Check(!memory.layout.Inspection() && memory.layout.Makeover() && memory.layout.Creation(),
+        "Conflicting offsets disable inspection without falling back to the old layout");
+    std::cout << "PASS: moved inspection fields and conflicting getter\n";
+}
+
 int CheckImage(const wchar_t* path, bool baseline)
 {
     const auto file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -836,13 +1019,25 @@ int CheckImage(const wchar_t* path, bool baseline)
     const auto makeover = face::HasAppearanceImportBindings(memory, face::Editor::Makeover);
     const auto creation = face::HasAppearanceImportBindings(memory, face::Editor::Creation);
     std::cout << "scanMs=" << GetTickCount64() - start << " makeover=" << layout.Makeover()
-        << " creation=" << layout.Creation() << " photos=" << bool(layout.previewSurfaceCallback)
+        << " creation=" << layout.Creation() << " inspection=" << layout.Inspection()
+        << " inspectionEvent=" << layout.InspectionEvent()
+        << " photos=" << bool(layout.previewSurfaceCallback)
         << " makeoverImport=" << makeover << " creationImport=" << creation << '\n';
-    Check(layout.Makeover() && layout.Creation() && layout.previewSurfaceCallback && makeover && creation,
+    Check(layout.Makeover() && layout.Creation() && layout.InspectionEvent() && layout.previewSurfaceCallback && makeover && creation,
         "Incomplete dynamic bindings");
-    if (baseline) Check(layout == face::profile::naeu || layout == face::profile::china,
-        "Dynamic bindings differ from the historical fixture");
+    if (baseline && layout != face::profile::naeu) {
+        // The historical CN fixture predates inspection. Compare all recorded
+        // addresses, keeping the independent inspection checks above and below.
+        auto recorded = layout;
+        recorded.inspectionCallback = recorded.inspectionVtable = recorded.inspectionInterface = 0;
+        recorded.characterVtable = recorded.characterInterface = recorded.coreStatsVtable = 0;
+        recorded.inspectionOffsets = {};
+        recorded.inspectionSetter = recorded.playerVtable = recorded.playerCharacter = 0;
+        Check(recorded == face::profile::china, "Dynamic bindings differ from the historical fixture");
+    }
     CheckReader(layout);
+    CheckInspection(layout);
+    if (layout == face::profile::naeu) CheckMovedInspection(memory);
     CheckCreation(layout);
     CheckFooter(layout);
     CheckPhotoArea(layout);
@@ -882,6 +1077,11 @@ int CheckImage(const wchar_t* path, bool baseline)
         "Missing makeover import must preserve export and creation");
     sample.duplicate = true;
     Check(!face::locator::Resolve(changed).setPreviewField, "Ambiguous entry must be rejected");
+    sample = {memory.image + layout.coreStatsVtable + 0x30, 0, false};
+    changed.layout = face::locator::Resolve(changed);
+    Check(!changed.layout.Inspection() && changed.layout.Makeover() && changed.layout.Creation()
+        && face::HasAppearanceImportBindings(changed, face::Editor::Makeover),
+        "Changed appearance getter disables inspection alone");
     UnmapViewOfFile(view);
     return 0;
 }
@@ -897,7 +1097,7 @@ void CheckDll(const wchar_t* path)
     Check(addon && std::string_view(addon->Name) == "CoS Face Presets"
         && addon->Signature == 0x903c01a2u && addon->APIVersion == NEXUS_API_VERSION, "Nexus identity mismatch");
     Check(addon->Version.Major == 0 && addon->Version.Minor == 6
-        && addon->Version.Build == 10 && addon->Version.Revision == 0, "Release tag must match DLL version");
+        && addon->Version.Build == 14 && addon->Version.Revision == 0, "Release tag must match DLL version");
     const auto resource = FindResourceW(module, MAKEINTRESOURCEW(ATLAS_BROKER_RESOURCE), RT_RCDATA);
     Check(resource && SizeofResource(module, resource) > 1024, "Single DLL must contain the Windows login program");
     const auto payload = LoadResource(module, resource);
@@ -972,6 +1172,10 @@ void CheckDll(const wchar_t* path)
         for (const auto& [key, text] : translations)
             Check(!text[0].empty() && !text[1].empty() && text[0] != text[1], "Missing bilingual UI label");
         for (const auto* key : {"CoSFacePresets.Update", "CoSFacePresets.InvalidCode", "CoSFacePresets.CreationRequiresKit",
+            "CoSFacePresets.InspectExport", "CoSFacePresets.Inspected", "CoSFacePresets.InspectHint",
+            "CoSFacePresets.InspectCopy", "CoSFacePresets.InspectWaiting", "CoSFacePresets.InspectBinding",
+            "CoSFacePresets.InspectDialog", "CoSFacePresets.InspectPlayer", "CoSFacePresets.InspectCharacter",
+            "CoSFacePresets.InspectData", "CoSFacePresets.InspectReady",
             "CoSFacePresets.PartialImport", "CoSFacePresets.RetainedColors", "CoSFacePresets.RetainedPresets",
             "CoSFacePresets.PartialOptions", "CoSFacePresets.PartialReason", "CoSFacePresets.PartialSex",
             "CoSFacePresets.PartialNone", "CoSFacePresets.FaceOption", "CoSFacePresets.PartialKitApplied",
@@ -980,10 +1184,12 @@ void CheckDll(const wchar_t* path)
         Check(!translations.contains("CoSFacePresets.SavePhotos"), "Screenshot archive export must be removed");
         if (displayLanguage == 0) {
             Check(frame().find("Interface language") != std::string::npos, "Default to English and show the language setting");
+            Check(frame().find("Copy inspected preset") != std::string::npos, "Show the fallback without an overlay");
             choose(1);
             Check(chat::LoadInterfaceLanguage(folder) == chat::InterfaceLanguage::SimplifiedChinese,
                 "Save Simplified Chinese from the settings page");
             Check(frame().find("界面语言") != std::string::npos, "Apply the selected language without a reload");
+            Check(frame().find("复制外观检查捏脸码") != std::string::npos, "Translate the inspection fallback");
         } else {
             Check(frame().find("界面语言") != std::string::npos, "Restore the saved language on reload");
             choose(0);
@@ -1012,6 +1218,7 @@ int CheckLive(const wchar_t* processId, const wchar_t* imageBase, std::wstring_v
     memory.stop = lifetime.get_token();
     const auto started = std::chrono::steady_clock::now();
     std::cout << "CLIENT=" << (memory.layout.Makeover() && memory.layout.Creation() ? "bound" : "incomplete")
+        << " inspection=" << (memory.layout.Inspection() ? "bound" : "missing")
         << " makeoverImport=" << (face::HasAppearanceImportBindings(memory, face::Editor::Makeover) ? "bound" : "missing")
         << " creationImport=" << (face::HasAppearanceImportBindings(memory, face::Editor::Creation) ? "bound" : "missing") << '\n';
     face::PreviewTarget preview{};
@@ -1040,6 +1247,12 @@ int CheckLive(const wchar_t* processId, const wchar_t* imageBase, std::wstring_v
         std::cout << "Appearance " << (capture.preview == expected ? "matches" : "differs")
             << ", sex " << (capture.preview[face::profile::sex] == expected[face::profile::sex]
                 ? "matches" : "differs") << '\n';
+    }
+    if (capture.editor == face::Editor::Inspection) {
+        Check(!importBound && !photoArea, "Inspection must be read-only");
+        std::cout << "READY editor=inspection bytes=" << capture.preview.size()
+            << " footer=" << (position && footer->target == preview ? "bound" : "missing") << '\n';
+        return 0;
     }
     std::size_t changes = 0;
     for (std::size_t i = 0; i < capture.original.size(); ++i)
@@ -1077,6 +1290,7 @@ int wmain(int argc, wchar_t** argv)
             CheckPhotoArea(layout);
         }
         CheckReadableRanges();
+        CheckInspection(face::profile::naeu);
         CheckImport();
         CheckChineseFaceVariant();
         CheckPartialImportPlan();
@@ -1094,7 +1308,7 @@ int wmain(int argc, wchar_t** argv)
             && !face::HasAppearanceImportBindings(hostMemory, face::Editor::Creation),
             "Reject both kinds of native import when the game functions cannot be verified");
         CheckDll(argv[1]);
-        std::cout << "PASS: makeover and creation registry, share codes, import gates, TXT exports, publication PNG crops and Nexus callbacks\n";
+        std::cout << "PASS: makeover, creation, inspection export, share codes, import gates, TXT exports, publication PNG crops and Nexus callbacks\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

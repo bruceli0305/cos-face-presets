@@ -1,4 +1,5 @@
 #include "Client.h"
+#include "Locator.h"
 #include "Export.h"
 #include "PhotoExport.h"
 #include "../AtlasPluginLogin/LoginClient.h"
@@ -10,12 +11,13 @@
 #include <imgui.h>
 #include <wincrypt.h>
 
+#include <atomic>
 #include <future>
 #include <mutex>
 
 namespace {
 constexpr char name[] = "CoS Face Presets";
-constexpr AddonVersion_t version{0, 6, 10, 0};
+constexpr AddonVersion_t version{0, 6, 14, 0};
 constexpr char updateLink[] = "https://github.com/bruceli0305/cos-face-presets";
 struct Label {
     const char* id;
@@ -50,6 +52,79 @@ face::Capture exportCapture{};
 face::PreviewTarget exportTarget{};
 std::u8string savedPath;
 atlas::login::LoginClient atlasLogin;
+
+using InspectPlayer = void (*)(face::Address, face::Address);
+InspectPlayer originalInspect = nullptr;
+void* inspectionEntry = nullptr;
+std::atomic_uint inspectionCalls{};
+std::mutex inspectionMutex;
+face::InspectionSnapshot inspectionSnapshot{};
+std::uint64_t inspectionGeneration = 0;
+std::uint64_t exportGeneration = 0;
+const Label* inspectionFeedback = nullptr;
+double inspectionFeedbackUntil = 0;
+
+void OnInspectPlayer(face::Address dialog, face::Address player)
+{
+    ++inspectionCalls;
+    struct ActiveCall {
+        ~ActiveCall() { --inspectionCalls; }
+    } active;
+    // Never hold the lock across the game's handler. Another inspection can
+    // start before the first one has finished building its model.
+    std::uint64_t generation = 0;
+    face::InspectionSnapshot incoming{};
+    try {
+        {
+            std::lock_guard lock(inspectionMutex);
+            generation = ++inspectionGeneration;
+            inspectionSnapshot = {};
+        }
+        incoming = face::CaptureInspection(client, dialog, player);
+    } catch (...) { incoming = {face::InspectionState::Dialog}; }
+    originalInspect(dialog, player);
+    try {
+        std::lock_guard lock(inspectionMutex);
+        if (inspectionGeneration == generation) inspectionSnapshot = incoming;
+    } catch (...) {}
+}
+
+void ObserveInspections(AddonAPI_t* host)
+{
+    if (!client.layout.InspectionEvent() || !host->MinHook_Create || !host->MinHook_Enable
+        || !host->MinHook_Disable || !host->MinHook_Remove) return;
+    const auto address = client.image + client.layout.inspectionSetter;
+    face::Address method = 0;
+    std::array<std::uint8_t, face::locator::inspectionSetter.length> entry{};
+    if (!client.Read(client.image + client.layout.inspectionVtable, method) || method != address
+        || !client.Read(address, entry) || !face::locator::inspectionSetter.Matches(entry.data())
+        || face::Field<std::uint32_t>(entry, 78) != client.layout.inspectionOffsets.character) return;
+    auto* target = reinterpret_cast<void*>(address);
+    void* original = nullptr;
+    if (host->MinHook_Create(target, reinterpret_cast<void*>(OnInspectPlayer), &original) != MH_OK) return;
+    originalInspect = reinterpret_cast<InspectPlayer>(original);
+    if (!originalInspect || host->MinHook_Enable(target) != MH_OK) {
+        host->MinHook_Remove(target);
+        originalInspect = nullptr;
+        return;
+    }
+    inspectionEntry = target;
+}
+
+void StopObservingInspections()
+{
+    if (inspectionEntry && api->MinHook_Disable(inspectionEntry) == MH_OK) {
+        while (inspectionCalls.load()) std::this_thread::yield();
+        api->MinHook_Remove(inspectionEntry);
+        inspectionEntry = nullptr;
+        originalInspect = nullptr;
+    }
+    std::lock_guard lock(inspectionMutex);
+    ++inspectionGeneration;
+    inspectionSnapshot = {};
+    inspectionFeedback = nullptr;
+    inspectionFeedbackUntil = 0;
+}
 
 struct ShareAttempt {
     face::Code code;
@@ -97,6 +172,20 @@ ImportFeedbackState importFeedback;
 
 constexpr Label importButton{"CoSFacePresets.Import", "Import", "导入"};
 constexpr Label exportButton{"CoSFacePresets.Export", "Export", "导出"};
+constexpr Label inspectButton{"CoSFacePresets.InspectExport", "Export preset", "导出捏脸码"};
+constexpr Label inspectCopy{"CoSFacePresets.InspectCopy", "Copy inspected preset", "复制外观检查捏脸码"};
+constexpr Label inspectWaiting{"CoSFacePresets.InspectWaiting", "Open Inspect Cosmetics again.", "请重新打开「外观检查」。"};
+constexpr Label inspectBinding{"CoSFacePresets.InspectBinding", "Inspection event unavailable. Only live data can be read.",
+    "未能监听外观检查，当前只能读取窗口仍保留的数据。"};
+constexpr Label inspectDialog{"CoSFacePresets.InspectDialog", "Could not verify the inspection window.", "未能确认外观检查窗口。"};
+constexpr Label inspectPlayer{"CoSFacePresets.InspectPlayer", "Could not identify the inspected player.", "未能识别被检查的玩家。"};
+constexpr Label inspectCharacter{"CoSFacePresets.InspectCharacter", "Could not verify the character record.", "未能确认角色与外观记录的对应关系。"};
+constexpr Label inspectData{"CoSFacePresets.InspectData", "Appearance data is unavailable or changing.", "捏脸数据尚未就绪或正在变化。"};
+constexpr Label inspectReady{"CoSFacePresets.InspectReady", "Inspected preset ready.", "已读取外观检查捏脸码。"};
+constexpr Label inspectedItem{"CoSFacePresets.Inspected", "Inspected character", "正在查看的角色"};
+constexpr Label inspectHint{"CoSFacePresets.InspectHint",
+    "Local copy only. This preset excludes equipment skins and dyes.",
+    "仅复制或保存到本机。捏脸码不包含装备皮肤和染料。"};
 constexpr Label currentItem{"CoSFacePresets.Current", "Current preview", "当前预览"};
 constexpr Label originalItem{"CoSFacePresets.Original", "Original appearance", "角色原始"};
 constexpr Label popupTitle{"CoSFacePresets.ImportTitle", "Import preset###CoSFaceImport", "导入捏脸码###CoSFaceImport"};
@@ -144,8 +233,8 @@ constexpr Label photoCaptureError{"CoSFacePresets.PhotoCaptureError",
 constexpr Label saveError{"CoSFacePresets.SaveError", "Could not save the TXT file.", "无法保存 TXT 文件。"};
 constexpr Label clipboardError{"CoSFacePresets.ClipboardError", "Clipboard is unavailable.", "剪贴板不可用。"};
 constexpr Label exportError{"CoSFacePresets.ExportError",
-    "Open the appearance editor in character creation or at an Aesthetician to export a preset.",
-    "请在创建角色或化妆师处打开外观编辑界面后再导出。"};
+    "Could not verify the appearance. Reopen the panel and try again.",
+    "无法确认当前外观，请重新打开外观窗口后再试。"};
 constexpr Label crossSexHint{"CoSFacePresets.CrossSex",
     "Eye sliders updated. The current preview's sex and other features were kept.",
     "已导入眼睛滑杆，保留当前预览的性别和其他外观。"};
@@ -166,8 +255,8 @@ constexpr Label applyingHint{"CoSFacePresets.Applying", "Updating preview…", "
 constexpr Label sendErrorHint{"CoSFacePresets.SendError",
     "Could not send the preset to the game preview.", "无法将分享码发送到游戏预览。"};
 constexpr Label optionsHint{"CoSFacePresets.Options",
-    "Open the appearance editor in character creation or at an Aesthetician to import or export presets.",
-    "在创建角色或化妆师处打开外观编辑界面，即可导入和导出捏脸码。"};
+    "Import or export at an Aesthetician or in character creation. Inspect Cosmetics supports export only.",
+    "创建角色和化妆师界面支持导入与导出。在「外观检查」窗口可导出当前角色的捏脸码。"};
 constexpr Label creationOptionsHint{"CoSFacePresets.CreationOptions",
     "Character creation supports standard appearance options. Use an Aesthetician for Total Makeover Kit options.",
     "创建角色时可使用普通外观选项。「百变易容包」专属选项请在化妆师处应用。"};
@@ -236,7 +325,9 @@ constexpr Label atlasStorage{"CoSFacePresets.AtlasStorage", "Unable to access th
 constexpr Label atlasLocalLogout{"CoSFacePresets.AtlasLocalLogout", "Signed out here. Revoke the device in account settings if needed.", "本机已退出，可在个人中心取消此设备的授权。"};
 constexpr Label updateHint{"CoSFacePresets.Update",
     "Check for updates on the Nexus Addons page.", "可在 Nexus 插件页面检查更新。"};
-constexpr std::array labels{importButton, exportButton, currentItem, originalItem, popupTitle, pasteHint,
+constexpr std::array labels{importButton, exportButton, inspectButton, inspectedItem, inspectHint,
+    inspectCopy, inspectWaiting, inspectBinding, inspectDialog, inspectPlayer, inspectCharacter, inspectData, inspectReady,
+    currentItem, originalItem, popupTitle, pasteHint,
     confirmButton, cancelButton, kitHint, raceHint, invalidOptionsHint, keepSexLabel, keepSexHint,
     appliedKitHint, exportTitle, copyButton,
     saveButton, copiedHint, savedHint, shareButton, shareHint, sharePreviewHint, shareAuthorize, shareWorking, shareSaved,
@@ -395,12 +486,69 @@ ImportFeedbackState ReadImportFeedback()
     return importFeedback.revision == importRevision ? importFeedback : ImportFeedbackState{};
 }
 
+const Label& InspectionMessage(face::InspectionState state)
+{
+    using face::InspectionState;
+    switch (state) {
+    case InspectionState::Ready: return inspectReady;
+    case InspectionState::Dialog: return inspectDialog;
+    case InspectionState::Player: return inspectPlayer;
+    case InspectionState::Character: return inspectCharacter;
+    case InspectionState::Data: return inspectData;
+    default: return inspectionEntry ? inspectWaiting : inspectBinding;
+    }
+}
+
+face::InspectionSnapshot CurrentInspection(std::uint64_t* generation = nullptr)
+{
+    using namespace face;
+    std::lock_guard lock(inspectionMutex);
+    if (generation) *generation = inspectionGeneration;
+    if (inspectionCalls.load()) return {};
+    if (inspectionSnapshot.target.dialog.handle && !InspectionStillOpen(client, inspectionSnapshot))
+        inspectionSnapshot = {};
+    const auto dialog = inspectionSnapshot.target.dialog.handle ? inspectionSnapshot.target.dialog
+        : footer && footer->target.editor == Editor::Inspection ? footer->target.dialog : Window{};
+    if (!dialog.handle) return inspectionSnapshot;
+    Registry registry{};
+    Address character = 0;
+    if (!ReadRegistry(client, registry) || !ReadInspectionDialog(client, registry, dialog, character))
+        return {InspectionState::Dialog};
+    if (!character) return inspectionSnapshot;
+    // As long as a live binding exists it takes priority. Do not substitute
+    // an earlier snapshot for an invalid or changing live record.
+    const auto target = ReadInspectedCharacter(client, dialog, character);
+    if (!target) return {InspectionState::Character};
+    const auto capture = ReadAppearanceAt(client, *target);
+    if (capture.state != State::Ready) return {InspectionState::Data};
+    return {InspectionState::Ready, *target, capture};
+}
+
+bool SameInspectedExport()
+{
+    std::uint64_t generation = 0;
+    const auto current = CurrentInspection(&generation);
+    return generation == exportGeneration && current.state == face::InspectionState::Ready
+        && current.target == exportTarget && current.capture == exportCapture;
+}
+
 void OpenExport()
 {
     try {
         if (!footer) return;
-        exportTarget = footer->target;
-        exportCapture = face::ReadAppearanceAt(client, exportTarget);
+        if (footer->target.editor == face::Editor::Inspection) {
+            const auto current = CurrentInspection(&exportGeneration);
+            if (current.state != face::InspectionState::Ready || current.target.dialog != footer->target.dialog) {
+                if (api->GUI_SendAlert) api->GUI_SendAlert(Localized(current.state == face::InspectionState::Ready
+                    ? inspectWaiting : InspectionMessage(current.state)));
+                return;
+            }
+            exportTarget = current.target;
+            exportCapture = current.capture;
+        } else {
+            exportTarget = footer->target;
+            exportCapture = face::ReadAppearanceAt(client, exportTarget);
+        }
         if (exportCapture.state == face::State::Ready) {
             exportPreview = true;
             exportFeedback = nullptr;
@@ -441,7 +589,7 @@ void SaveCode(const face::Code& code)
     savedPath.clear();
     exportFeedback = &saveError;
     try {
-        if (const auto saved = face::SaveCodeText(ExportDirectory(), code, exportPreview)) {
+        if (const auto saved = face::SaveCodeText(ExportDirectory(), code, exportPreview, exportCapture.editor)) {
             savedPath = saved->u8string();
             exportFeedback = &savedHint;
         }
@@ -657,7 +805,18 @@ void DrawExportPopup()
     if (ImGui::BeginPopupModal(Localized(exportTitle), &exportPopupOpen, ImGuiWindowFlags_AlwaysAutoResize)) {
         const auto field = PopupCodeField();
         const auto busy = ShareBusy();
-        if (exportCapture.editor == face::Editor::Creation) {
+        const bool inspecting = exportCapture.editor == face::Editor::Inspection;
+        if (inspecting && !SameInspectedExport()) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            exportPopupOpen = false;
+            exportCapture = {};
+            exportTarget = {};
+            return;
+        }
+        if (inspecting) {
+            ImGui::TextUnformatted(Localized(inspectedItem));
+        } else if (exportCapture.editor == face::Editor::Creation) {
             ImGui::TextUnformatted(Localized(currentItem));
         } else {
             ImGui::SetNextItemWidth(field.width);
@@ -723,10 +882,14 @@ void DrawExportPopup()
                 }
             }
         } else {
-            ImGui::TextUnformatted(Localized(sharePreviewHint));
+            ImGui::TextUnformatted(Localized(inspecting ? inspectHint : sharePreviewHint));
         }
         ImGui::PopTextWrapPos();
         ImGui::EndPopup();
+    }
+    if (!exportPopupOpen && exportCapture.editor == face::Editor::Inspection) {
+        exportCapture = {};
+        exportTarget = {};
     }
 }
 
@@ -780,9 +943,26 @@ void DrawOptions()
         ImGui::TextWrapped("%s", "Simplified Chinese requires a Chinese font in Windows or Nexus.");
     ImGui::Text("%s %u.%u.%u", Localized(versionLabel), static_cast<unsigned>(version.Major),
         static_cast<unsigned>(version.Minor), static_cast<unsigned>(version.Build));
-    if (!client.layout.Makeover() || !client.layout.Creation())
+    if (!client.layout.Makeover() || !client.layout.Creation() || !client.layout.Inspection())
         ImGui::TextWrapped("%s", Localized(screenMissingHint));
     ImGui::TextWrapped("%s", Localized(optionsHint));
+    if (ImGui::Button(Localized(inspectCopy))) {
+        const auto current = CurrentInspection();
+        if (current.state == face::InspectionState::Ready) {
+            inspectionFeedback = &clipboardError;
+            if (ImGui::GetIO().SetClipboardTextFn) {
+                ImGui::SetClipboardText(face::Encode(current.capture.preview).data());
+                inspectionFeedback = &copiedHint;
+            }
+        } else {
+            inspectionFeedback = &InspectionMessage(current.state);
+            nextFooterSearch = 0;
+        }
+        inspectionFeedbackUntil = ImGui::GetTime() + 3;
+    }
+    const auto& message = inspectionFeedback && ImGui::GetTime() < inspectionFeedbackUntil
+        ? *inspectionFeedback : InspectionMessage(CurrentInspection().state);
+    ImGui::TextWrapped("%s", Localized(message));
     ImGui::TextWrapped("%s", Localized(updateHint));
     DrawAtlasLogin();
 }
@@ -830,7 +1010,7 @@ void DrawImportPopup(const std::optional<face::FooterPosition>& position)
     if (ImGui::BeginPopupModal(title, &importPopupOpen, ImGuiWindowFlags_AlwaysAutoResize)) {
         auto field = PopupCodeField();
         auto feedback = ReadImportFeedback();
-        if (!position || feedback.succeeded) {
+        if (!position || position->editor == face::Editor::Inspection || feedback.succeeded) {
             if (position && api->GUI_SendAlert && feedback.message) api->GUI_SendAlert(Localized(*feedback.message));
             ImGui::CloseCurrentPopup();
             importPopupOpen = false;
@@ -875,7 +1055,7 @@ void DrawImportPopup(const std::optional<face::FooterPosition>& position)
 
 void DrawPreviewButtons()
 {
-    if (!api || (!client.layout.Makeover() && !client.layout.Creation())) return;
+    if (!api || (!client.layout.Makeover() && !client.layout.Creation() && !client.layout.Inspection())) return;
     ImGui::SetCurrentContext(static_cast<ImGuiContext*>(api->ImguiContext));
     auto position = footer ? face::ReadFooter(client, *footer) : std::nullopt;
     if (!position) footer.reset();
@@ -890,6 +1070,21 @@ void DrawPreviewButtons()
         } catch (...) {}
         nextFooterSearch = now + 0.4;
     }
+    if (inspectionEntry) {
+        // The event gives us the exact window, independently of background
+        // registry scans. The settings action also works without screen bounds.
+        std::lock_guard lock(inspectionMutex);
+        if (inspectionSnapshot.target.dialog.handle && !face::InspectionStillOpen(client, inspectionSnapshot))
+            inspectionSnapshot = {};
+        const auto& target = inspectionSnapshot.target;
+        if (target.dialog.handle && (!footer || footer->target.dialog != target.dialog)) {
+            const face::FooterAnchor observed{target, target.dialog.panel, target.dialog.handle};
+            if (const auto attached = face::ReadFooter(client, observed)) {
+                position = attached;
+                footer = observed;
+            }
+        }
+    }
     if (!position && !footerWork.valid() && now >= nextFooterSearch) {
         try {
             footerCancel = std::stop_source{};
@@ -902,18 +1097,22 @@ void DrawPreviewButtons()
     if (!position && !importPopupOpen && !exportPopupOpen) return;
 
     const InterfaceFont font;
+    const bool inspecting = position && position->editor == face::Editor::Inspection;
     const auto* importLabel = Localized(importButton);
-    const auto* exportLabel = Localized(exportButton);
+    const auto* exportLabel = Localized(inspecting ? inspectButton : exportButton);
     const auto display = ImGui::GetIO().DisplaySize;
     const auto& style = ImGui::GetStyle();
-    const auto width = ImGui::CalcTextSize(importLabel).x + ImGui::CalcTextSize(exportLabel).x
-        + style.FramePadding.x * 4 + style.ItemSpacing.x;
+    const auto width = ImGui::CalcTextSize(exportLabel).x + style.FramePadding.x * 2
+        + (inspecting ? 0.0f : ImGui::CalcTextSize(importLabel).x + style.FramePadding.x * 2 + style.ItemSpacing.x);
     const auto height = ImGui::GetFrameHeight();
     ImVec2 point{};
     if (position) {
         constexpr float gap = 8;
         const auto left = position->left * display.x;
-        if (position->editor == face::Editor::Creation) {
+        if (inspecting) {
+            const auto [x, y] = position->InspectionButton(display.x, display.y, width, height);
+            point = {x, y};
+        } else if (position->editor == face::Editor::Creation) {
             point.x = std::clamp(left, 0.0f, std::max(display.x - width - gap, 0.0f));
             point.y = position->top * display.y - height - gap;
         } else {
@@ -934,16 +1133,18 @@ void DrawPreviewButtons()
     const auto drawn = ImGui::Begin("##CoSFacePresetFooter", nullptr, flags);
     ImGui::PopStyleVar(3);
     if (drawn && position) {
-        if (ImGui::Button(importLabel) && gameWindow && importMessage) {
-            importText = {};
-            keepCurrentSex = false;
-            ++importRevision;
-            importPopupOpen = true;
-            ImGui::OpenPopup(Localized(popupTitle));
+        if (!inspecting) {
+            if (ImGui::Button(importLabel) && gameWindow && importMessage) {
+                importText = {};
+                keepCurrentSex = false;
+                ++importRevision;
+                importPopupOpen = true;
+                ImGui::OpenPopup(Localized(popupTitle));
+            }
+            if (ImGui::IsItemHovered() && (!gameWindow || !importMessage))
+                ImGui::SetTooltip("%s", Localized(windowUnavailableHint));
+            ImGui::SameLine();
         }
-        if (ImGui::IsItemHovered() && (!gameWindow || !importMessage))
-            ImGui::SetTooltip("%s", Localized(windowUnavailableHint));
-        ImGui::SameLine();
         if (ImGui::Button(exportLabel)) OpenExport();
     }
     DrawImportPopup(position);
@@ -985,6 +1186,7 @@ void Load(AddonAPI_t* host)
             }
         }
     }
+    ObserveInspections(host);
     host->GUI_Register(RT_Render, DrawPreviewButtons);
     host->GUI_Register(RT_OptionsRender, DrawOptions);
     host->GUI_Register(RT_PreRender, CaptureExportPhoto);
@@ -996,6 +1198,7 @@ void Unload()
     api->GUI_Deregister(DrawOptions);
     api->GUI_Deregister(DrawPreviewButtons);
     api->GUI_Deregister(CaptureExportPhoto);
+    StopObservingInspections();
     footerCancel.request_stop();
     footerWork = {};
     chineseFonts.Reset();
@@ -1039,8 +1242,8 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
 {
     static AddonDefinition_t definition{
         0x903c01a2u, NEXUS_API_VERSION, name, version, "gw2.org.cn",
-        "Share character appearances in character creation and at an Aesthetician.",
-        Load, Unload, AF_None, UP_GitHub, updateLink,
+        "Import and export character presets, or export the character shown in Inspect Cosmetics.",
+        Load, Unload, AF_DisableHotloading, UP_GitHub, updateLink,
     };
     return &definition;
 }

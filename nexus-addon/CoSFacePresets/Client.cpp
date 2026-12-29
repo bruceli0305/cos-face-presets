@@ -39,6 +39,7 @@ bool ReadableRange(void* process, Address source, std::size_t size, std::stop_to
 bool ApplyAppearance(const Memory& memory, const PreviewTarget& target,
     const Appearance& existing, const Appearance& replacement)
 {
+    if (target.editor == Editor::Inspection) return false;
     using SetField = void (*)(Address, std::uint32_t, std::uint8_t);
     using SetAppearance = void (*)(Address, const std::uint8_t*);
     using Refresh = void (*)(Address);
@@ -86,6 +87,7 @@ Memory ClientMemory(HANDLE process, Address image)
 
 bool HasAppearanceImportBindings(const Memory& memory, Editor editor)
 {
+    if (editor == Editor::Inspection) return false;
     using profile::Layout;
     const auto valid = [&](locator::Member member) { return locator::Verified(memory, member); };
     if (!valid(&Layout::validateAppearance) || !valid(&Layout::refreshControls)) return false;
@@ -101,7 +103,7 @@ ImportState ImportPreview(const Memory& memory, const PreviewTarget& expectedTar
     std::optional<PartialImportPlan>* fallback)
 {
     if (fallback) fallback->reset();
-    if (memory.context != GetCurrentProcess()
+    if (expectedTarget.editor == Editor::Inspection || memory.context != GetCurrentProcess()
         || memory.image != reinterpret_cast<Address>(GetModuleHandleW(nullptr)))
         return ImportState::Unavailable;
 
@@ -158,7 +160,16 @@ ImportState ImportPreview(const Memory& memory, const PreviewTarget& expectedTar
 std::optional<FooterAnchor> FindFooter(const Memory& memory)
 {
     PreviewTarget target{};
-    if (ReadAppearance(memory, &target).state != State::Ready) return {};
+    Window inspection{};
+    if (ReadAppearance(memory, &target, &inspection).state != State::Ready) {
+        if (!inspection.handle) return {};
+        target = {inspection, {}, {}, Editor::Inspection};
+    }
+    if (target.editor == Editor::Inspection) {
+        const FooterAnchor anchor{target, target.dialog.panel, target.dialog.handle};
+        if (!ReadFooter(memory, anchor)) return {};
+        return anchor;
+    }
     Registry registry{};
     if (!ReadRegistry(memory, registry)) return {};
     const auto confirmButton = target.editor == Editor::Creation ? profile::creationContinueButton : 8u;
@@ -184,29 +195,68 @@ std::optional<FooterPosition> ReadFooter(const Memory& memory, const FooterAncho
     std::array<float, 4> rect{};
     std::array<float, 2> viewport{};
     const auto& target = anchor.target;
-    const auto confirmButton = target.editor == Editor::Creation ? profile::creationContinueButton : 8u;
-    if (ReadAppearanceAt(memory, target).state != State::Ready
-        || !ReadRegistry(memory, registry) || anchor.buttonHandle >= registry.size
-        || !memory.Read(registry.table + anchor.buttonHandle * sizeof(Address), panel) || panel != anchor.buttonPanel
-        || !memory.Read(panel + 0x270, handle) || handle != anchor.buttonHandle
-        || !IsChild(memory, target.dialog.panel, panel, confirmButton)
-        || !memory.Read(panel + 0x30, rect) || !memory.Read(memory.image + memory.layout.viewport, viewport))
-        return {};
-    if (target.editor == Editor::Creation) {
-        std::uint32_t flags = 0;
-        if (ReadCreationRecord(memory, registry, target) != target.record
-            || !memory.Read(panel + 0x29c, flags) || (flags & 0x200))
+    if (target.editor != Editor::Inspection && ReadAppearanceAt(memory, target).state != State::Ready) return {};
+    if (!ReadRegistry(memory, registry)) return {};
+    if (target.editor == Editor::Inspection) {
+        // There is no confirmation button on this read-only panel.
+        Address character = 0;
+        if (!ReadInspectionDialog(memory, registry, target.dialog, character)
+            || (target.character && character && character != target.character)) return {};
+        panel = target.dialog.panel;
+    } else {
+        const auto confirmButton = target.editor == Editor::Creation ? profile::creationContinueButton : 8u;
+        if (anchor.buttonHandle >= registry.size
+            || !memory.Read(registry.table + anchor.buttonHandle * sizeof(Address), panel) || panel != anchor.buttonPanel
+            || !memory.Read(panel + 0x270, handle) || handle != anchor.buttonHandle
+            || !IsChild(memory, target.dialog.panel, panel, confirmButton)) return {};
+        if (target.editor == Editor::Creation) {
+            std::uint32_t flags = 0;
+            if (ReadCreationRecord(memory, registry, target) != target.record
+                || !memory.Read(panel + 0x29c, flags) || (flags & 0x200))
+                return {};
+        } else if (!StillRegistered(memory, registry, target.dialog, memory.layout.dialogCallback)) {
             return {};
-    } else if (!StillRegistered(memory, registry, target.dialog, memory.layout.dialogCallback)) {
-        return {};
+        }
     }
+    if (!memory.Read(panel + 0x30, rect) || !memory.Read(memory.image + memory.layout.viewport, viewport))
+        return {};
     for (const auto value : rect) if (!std::isfinite(value)) return {};
     for (const auto size : viewport) if (!std::isfinite(size) || size < 100 || size > 16384) return {};
+    const auto panelLeft = rect[0];
+    if (target.editor == Editor::Inspection) {
+        // Check visibility against the clipped rect, but keep the original
+        // width so dragging the panel off screen does not change the UI scale.
+        rect[0] = (std::max)(0.0f, rect[0]);
+        rect[1] = (std::max)(0.0f, rect[1]);
+        rect[3] = (std::min)(viewport[1], rect[3]);
+    }
     if (rect[0] < 0 || rect[2] <= rect[0] || rect[0] >= viewport[0]
         || rect[1] < 0 || rect[3] <= rect[1] || rect[3] > viewport[1])
         return {};
-    return FooterPosition{rect[0] / viewport[0],
-        1 - (rect[1] + rect[3]) / (2 * viewport[1]), 1 - rect[3] / viewport[1], target.editor};
+    return FooterPosition{panelLeft / viewport[0],
+        1 - (rect[1] + rect[3]) / (2 * viewport[1]), 1 - rect[3] / viewport[1], target.editor,
+        rect[2] / viewport[0]};
+}
+
+std::array<float, 2> FooterPosition::InspectionButton(float displayWidth, float displayHeight,
+    float width, float height) const
+{
+    // The game reports the content rectangle below the title bar. Its width
+    // tracks game UI scale, while the button size follows the Nexus font.
+    const float panelWidth = (right - left) * displayWidth;
+    const float rightEdge = right * displayWidth;
+    const float titleCenter = top * displayHeight - panelWidth * 0.075f;
+    const float closeSpace = std::max(panelWidth * 0.10f, height + 8.0f);
+    const float maxX = std::max(0.0f, displayWidth - width);
+    float x = std::min(rightEdge - closeSpace - width, maxX);
+    float y = titleCenter - height / 2;
+    // Keep the title clear with oversized fonts or a partially visible panel.
+    if (x < rightEdge - panelWidth / 2 || x < 0) {
+        if (rightEdge + 8 <= maxX) x = rightEdge + 8;
+        else if (left * displayWidth >= width + 8) x = left * displayWidth - width - 8;
+        else y = titleCenter - panelWidth * 0.05f - height - 4;
+    }
+    return {std::clamp(x, 0.0f, maxX), std::clamp(y, 0.0f, std::max(0.0f, displayHeight - height))};
 }
 
 std::optional<PhotoArea> ReadMakeoverPhotoArea(const Memory& memory, const PreviewTarget& target)

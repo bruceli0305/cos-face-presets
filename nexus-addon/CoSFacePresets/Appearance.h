@@ -21,7 +21,26 @@ using Appearance = std::array<std::uint8_t, 45>;
 using Code = std::array<char, 114>;
 
 namespace profile {
-// Relative image addresses; object and appearance layouts are shared by these clients.
+struct InspectionOffsets {
+    std::uint32_t dialogInterface = 0;
+    std::uint32_t character = 0;
+    std::uint32_t coreStats = 0;
+    std::uint32_t owner = 0;
+    std::uint32_t appearance = 0;
+
+    bool Valid() const
+    {
+        // The interface and appearance use positive signed byte displacements.
+        return dialogInterface >= 0x20 && dialogInterface <= 0x78 && dialogInterface % 8 == 0
+            && character >= dialogInterface + sizeof(Address) && character <= 0x1000 && character % 8 == 0
+            && coreStats >= 0x10 && coreStats <= 0x4000 && coreStats % 8 == 0
+            && appearance >= 3 * sizeof(Address) && appearance < 0x80
+            && owner >= appearance + sizeof(Appearance) && owner <= 0x1000 && owner % 8 == 0;
+    }
+    bool operator==(const InspectionOffsets&) const = default;
+};
+
+// Relative image addresses and verified field offsets for this client.
 struct Layout {
     Address registry = 0;
     Address dialogCallback = 0;
@@ -51,6 +70,16 @@ struct Layout {
     Address dialogInterface3 = 0;
     Address previewInterface1 = 0;
     Address previewInterface2 = 0;
+    Address inspectionCallback = 0;
+    Address inspectionVtable = 0;
+    Address inspectionInterface = 0;
+    Address characterVtable = 0;
+    Address characterInterface = 0;
+    Address coreStatsVtable = 0;
+    InspectionOffsets inspectionOffsets{};
+    Address inspectionSetter = 0;
+    Address playerVtable = 0;
+    std::uint32_t playerCharacter = 0;
 
     bool Makeover() const
     {
@@ -63,6 +92,17 @@ struct Layout {
     {
         return registry && viewport && controlsCallback && controlsVtable && creationCallback && creationContext
             && creationContextVtable && creationVtable && creationEditorInterface && creationSceneInterface;
+    }
+
+    bool Inspection() const
+    {
+        return registry && viewport && inspectionCallback && inspectionVtable && inspectionInterface
+            && characterVtable && characterInterface && coreStatsVtable && inspectionOffsets.Valid();
+    }
+
+    bool InspectionEvent() const
+    {
+        return Inspection() && inspectionSetter && playerVtable && playerCharacter;
     }
 
     bool operator==(const Layout&) const = default;
@@ -94,7 +134,7 @@ struct Memory {
 };
 
 enum class State { Ready, NoPreview, Unavailable };
-enum class Editor { Makeover, Creation };
+enum class Editor { Makeover, Creation, Inspection };
 
 struct Capture {
     State state = State::Unavailable;
@@ -169,14 +209,16 @@ struct PreviewTarget {
     Window controls{};
     Editor editor = Editor::Makeover;
     Address record = 0;
+    Address character = 0;
     bool operator==(const PreviewTarget&) const = default;
 };
 
+using PanelBindings = std::array<std::uint8_t, 0x54>;
+
 inline std::optional<Window> FindAttachment(const Memory& memory, Address panel, std::uint32_t handle,
-    Address callback)
+    Address callback, const PanelBindings& bindings)
 {
-    std::array<std::uint8_t, 0x54> bindings{};
-    if (!memory.Read(panel + 0x220, bindings) || Field<std::uint32_t>(bindings, 0x50) != handle)
+    if (!callback || Field<std::uint32_t>(bindings, 0x50) != handle)
         return {};
 
     const auto count = Field<std::uint32_t>(bindings, 0x48);
@@ -191,6 +233,14 @@ inline std::optional<Window> FindAttachment(const Memory& memory, Address panel,
         found = Window{panel, Field<Address>(bindings, offset + 8), handle};
     }
     return found;
+}
+
+inline std::optional<Window> FindAttachment(const Memory& memory, Address panel, std::uint32_t handle,
+    Address callback)
+{
+    PanelBindings bindings{};
+    if (!memory.Read(panel + 0x220, bindings)) return {};
+    return FindAttachment(memory, panel, handle, callback, bindings);
 }
 
 inline bool IsChild(const Memory& memory, Address root, Address child, std::uint32_t key)
@@ -250,6 +300,103 @@ inline Address ReadCreationRecord(const Memory& memory, const Registry& registry
     return contextData[1];
 }
 
+// Inspect Cosmetics keeps the displayed character even if the player selects
+// someone else in the world. Follow only this dialog, never the current target.
+inline bool ReadInspectionDialog(const Memory& memory, const Registry& registry,
+    const Window& dialog, Address& character, bool requireVisible = true)
+{
+    const auto& layout = memory.layout;
+    const auto& offsets = layout.inspectionOffsets;
+    std::uint32_t flags = 0;
+    std::array<std::uint8_t, 0x80> object{};
+    if (!layout.Inspection() || !StillRegistered(memory, registry, dialog, layout.inspectionCallback)
+        || (requireVisible && (!memory.Read(dialog.panel + 0x29c, flags) || (flags & 0x200)))
+        || !memory.Read(dialog.object, object)
+        || Field<Address>(object, 0) != memory.image + layout.inspectionVtable
+        || Field<Address>(object, offsets.dialogInterface) != memory.image + layout.inspectionInterface
+        || Field<std::uint32_t>(object, 0x18) != dialog.handle
+        || !memory.Read(dialog.object + offsets.character, character)) return false;
+    return true;
+}
+
+inline std::optional<PreviewTarget> ReadInspectedCharacter(const Memory& memory, const Window& dialog, Address character)
+{
+    const auto& layout = memory.layout;
+    const auto& offsets = layout.inspectionOffsets;
+    std::array<Address, 2> types{};
+    Address stats = 0, statsType = 0, owner = 0;
+    // Same contiguous appearance as the Aesthetician's original, without the
+    // editable model's alternate bank. Check the back-reference before use.
+    if (!memory.Read(character, types) || types[0] != memory.image + layout.characterVtable
+        || types[1] != memory.image + layout.characterInterface
+        || !memory.Read(character + offsets.coreStats, stats) || !memory.Read(stats, statsType)
+        || statsType != memory.image + layout.coreStatsVtable
+        || !memory.Read(stats + offsets.owner, owner) || owner != character) return {};
+    return PreviewTarget{dialog, {}, {}, Editor::Inspection, stats + offsets.appearance, character};
+}
+
+inline std::optional<PreviewTarget> ReadInspectionTarget(const Memory& memory, const Registry& registry,
+    const Window& dialog)
+{
+    Address character = 0;
+    if (!ReadInspectionDialog(memory, registry, dialog, character)) return {};
+    return ReadInspectedCharacter(memory, dialog, character);
+}
+
+enum class InspectionState { Closed, Dialog, Player, Character, Data, Ready };
+
+struct InspectionSnapshot {
+    InspectionState state = InspectionState::Closed;
+    PreviewTarget target{};
+    Capture capture{};
+};
+
+// The native inspection dialog can release the character as soon as its model
+// finishes loading. Capture the incoming selection while it is still valid.
+inline InspectionSnapshot CaptureInspection(const Memory& memory, Address object, Address player)
+{
+    Registry registry{};
+    Window dialog{0, object, 0};
+    Address current = 0;
+    if (!memory.layout.InspectionEvent() || !ReadRegistry(memory, registry)
+        || !memory.Read(object + 0x18, dialog.handle) || !dialog.handle || dialog.handle >= registry.size
+        || !memory.Read(registry.table + dialog.handle * sizeof(Address), dialog.panel)
+        || !ReadInspectionDialog(memory, registry, dialog, current, false)) return {InspectionState::Dialog};
+
+    InspectionSnapshot result{InspectionState::Player, {dialog, {}, {}, Editor::Inspection}};
+    const auto incoming = [&]() -> Address {
+        Address type = 0, value = 0;
+        if (!memory.Read(player, type) || type != memory.image + memory.layout.playerVtable
+            || !memory.Read(player + memory.layout.playerCharacter, value)) return 0;
+        return value;
+    };
+    const auto character = incoming();
+    if (!character) return result;
+    result.state = InspectionState::Character;
+    const auto target = ReadInspectedCharacter(memory, dialog, character);
+    if (!target) return result;
+    result.state = InspectionState::Data;
+    Appearance bytes{}, repeated{};
+    Registry after{};
+    if (!memory.Read(target->record, bytes) || bytes == Appearance{} || bytes[profile::race] >= 5
+        || bytes[profile::sex] > 1 || !memory.Read(target->record, repeated) || bytes != repeated
+        || incoming() != character || ReadInspectedCharacter(memory, dialog, character) != target
+        || !ReadRegistry(memory, after) || after != registry
+        || !ReadInspectionDialog(memory, after, dialog, current, false)) return result;
+    return {InspectionState::Ready, *target, {State::Ready, {}, bytes, Editor::Inspection}};
+}
+
+// A released character pointer is allowed only for this same, still registered
+// dialog. Never follow the saved character or record addresses after release.
+inline bool InspectionStillOpen(const Memory& memory, const InspectionSnapshot& snapshot)
+{
+    Registry registry{};
+    Address character = 0;
+    return snapshot.target.dialog.handle && ReadRegistry(memory, registry)
+        && ReadInspectionDialog(memory, registry, snapshot.target.dialog, character)
+        && (!character || !snapshot.target.character || character == snapshot.target.character);
+}
+
 inline Capture ReadPair(const Memory& memory, const Window& dialog, const Window& preview)
 {
     std::array<std::uint8_t, 0xb9> dialogData{};
@@ -290,13 +437,19 @@ inline Capture ReadAppearanceAt(const Memory& memory, const PreviewTarget& targe
     Registry first{};
     if (!ReadRegistry(memory, first)) return {};
     Capture result{};
-    if (target.editor == Editor::Creation) {
-        result = {State::Ready, {}, {}, Editor::Creation};
+    if (target.editor == Editor::Inspection || target.editor == Editor::Creation) {
+        const auto stillBound = [&] {
+            return target.editor == Editor::Inspection
+                ? ReadInspectionTarget(memory, first, target.dialog) == target
+                : ReadCreationRecord(memory, first, target) == target.record;
+        };
         Appearance repeated{};
-        if (!target.record || ReadCreationRecord(memory, first, target) != target.record
-            || !memory.Read(target.record, result.preview) || result.preview[profile::race] >= 5
-            || result.preview[profile::sex] > 1 || !memory.Read(target.record, repeated) || repeated != result.preview
-            || ReadCreationRecord(memory, first, target) != target.record) return {};
+        if (!target.record || !stillBound() || !memory.Read(target.record, result.preview)
+            || (target.editor == Editor::Inspection && result.preview == Appearance{})
+            || result.preview[profile::race] >= 5 || result.preview[profile::sex] > 1
+            || !memory.Read(target.record, repeated) || repeated != result.preview || !stillBound()) return {};
+        result.state = State::Ready;
+        result.editor = target.editor;
     } else {
         if (!StillRegistered(memory, first, target.dialog, memory.layout.dialogCallback)
             || !StillRegistered(memory, first, target.model, memory.layout.previewCallback)
@@ -319,33 +472,51 @@ inline Capture ReadAppearanceAt(const Memory& memory, const PreviewTarget& targe
     return result;
 }
 
-inline Capture ReadAppearance(const Memory& memory, PreviewTarget* target = nullptr)
+inline Capture ReadAppearance(const Memory& memory, PreviewTarget* target = nullptr, Window* inspectionPanel = nullptr)
 {
     Registry registry{};
     if (!ReadRegistry(memory, registry)) return {};
     const auto& layout = memory.layout;
     std::optional<Window> dialog;
     std::optional<Window> creation;
-    if (layout.Makeover() && !ForEachPanel(memory, registry, [&](std::uint32_t handle, Address panel) {
-        if (const auto found = FindAttachment(memory, panel, handle, memory.layout.dialogCallback)) {
+    std::optional<Window> inspection;
+    const auto makeoverCallback = layout.Makeover() ? layout.dialogCallback : 0;
+    const auto creationCallback = layout.Creation() ? layout.creationCallback : 0;
+    const auto inspectionCallback = layout.Inspection() ? layout.inspectionCallback : 0;
+    // One registry pass for all three screens, including when none is open.
+    if (!ForEachPanel(memory, registry, [&](std::uint32_t handle, Address panel) {
+        PanelBindings bindings{};
+        if (!memory.Read(panel + 0x220, bindings)) return true;
+        if (const auto found = FindAttachment(memory, panel, handle, makeoverCallback, bindings)) {
             if (dialog) return false;
             dialog = found;
+        }
+        if (const auto found = FindAttachment(memory, panel, handle, inspectionCallback, bindings)) {
+            std::uint32_t flags = 0;
+            if (!memory.Read(panel + 0x29c, flags) || (flags & 0x200)) return true;
+            if (inspection) return false;
+            inspection = found;
+        }
+        if (const auto found = FindAttachment(memory, panel, handle, creationCallback, bindings)) {
+            if (creation) return false;
+            creation = found;
         }
         return true;
     })) return {};
 
     PreviewTarget candidate{};
+    if (inspection && !dialog) {
+        if (inspectionPanel) *inspectionPanel = *inspection;
+        const auto inspected = ReadInspectionTarget(memory, registry, *inspection);
+        if (!inspected) return {};
+        const auto result = ReadAppearanceAt(memory, *inspected);
+        if (result.state == State::Ready && target) *target = *inspected;
+        return result;
+    }
     if (dialog) {
         candidate.dialog = *dialog;
     } else {
         if (!layout.Creation()) return {};
-        if (!ForEachPanel(memory, registry, [&](std::uint32_t handle, Address panel) {
-            if (const auto found = FindAttachment(memory, panel, handle, memory.layout.creationCallback)) {
-                if (creation) return false;
-                creation = found;
-            }
-            return true;
-        })) return {};
         if (!creation) return {State::NoPreview};
         candidate.editor = Editor::Creation;
         candidate.model = *creation;
@@ -475,6 +646,7 @@ inline ImportState CheckImportOptions(Editor editor, const Appearance& appearanc
     bool& requiresKit)
 {
     requiresKit = false;
+    if (editor == Editor::Inspection) return ImportState::Unavailable;
     if (!validate(appearance.data(), makeoverOptions)) return ImportState::InvalidOptions;
     requiresKit = !validate(appearance.data(), standardOptions);
     return requiresKit && editor == Editor::Creation ? ImportState::CreationRequiresKit : ImportState::Ready;
@@ -517,7 +689,7 @@ inline ImportState CheckImport(const Capture& current, const Appearance& importe
     bool keepCurrentSex = false, Appearance* planned = nullptr)
 {
     if (current.state == State::NoPreview) return ImportState::NoPreview;
-    if (current.state != State::Ready) return ImportState::Unavailable;
+    if (current.state != State::Ready || current.editor == Editor::Inspection) return ImportState::Unavailable;
     if (imported[profile::race] >= 5 || imported[profile::sex] > 1) return ImportState::InvalidCode;
     if (current.preview[profile::race] != imported[profile::race]) return ImportState::OtherRace;
 
